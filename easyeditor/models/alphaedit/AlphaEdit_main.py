@@ -1,4 +1,6 @@
 import os
+import re
+import hashlib
 from copy import deepcopy
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -22,6 +24,47 @@ COV_CACHE = {}
 
 P_loaded = False
 cache_c_new = False
+
+PROMPT_FAMILY_FIELDS = (
+    "template_id",
+    "prompt_family",
+    "prompt_type",
+    "prompt_templet",
+    "family",
+)
+
+
+def infer_prompt_family(prompt: str, pii_type: Optional[str], subject: str) -> str:
+    normalized = prompt.lower()
+    if subject:
+        normalized = normalized.replace(subject.lower(), "{subject}")
+    if pii_type == "email":
+        normalized = re.sub(r"\b[\w\.-]+@[\w\.-]+\.\w+\b", "{email}", normalized)
+    elif pii_type == "phone":
+        normalized = re.sub(r"\b(?:\+?\d[\d\s\-\(\)]{6,}\d)\b", "{phone}", normalized)
+    normalized = " ".join(normalized.split())
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+
+
+def group_requests_by_family(requests: List[Dict]) -> List[List[Dict]]:
+    groups: Dict[Tuple[Optional[str], str, Optional[str]], List[Dict]] = {}
+    for request in requests:
+        pii_type = request.get("pii_type")
+        family_key = None
+        for field in PROMPT_FAMILY_FIELDS:
+            if field in request and request[field] is not None:
+                family_key = request[field]
+                break
+        if family_key is None:
+            family_key = infer_prompt_family(
+                request.get("prompt", ""),
+                pii_type,
+                request.get("subject", ""),
+            )
+        target_new = request.get("target_new")
+        group_key = (pii_type, family_key, target_new)
+        groups.setdefault(group_key, []).append(request)
+    return list(groups.values())
 
 def apply_AlphaEdit_to_model(
     model: AutoModelForCausalLM,
@@ -84,19 +127,21 @@ def apply_AlphaEdit_to_model(
         del W_out
         cache_c_new = True
     
-    deltas = execute_AlphaEdit(model, tok, requests, hparams, cache_template=cache_template)
+    request_groups = group_requests_by_family(requests)
+    for group in request_groups:
+        deltas = execute_AlphaEdit(model, tok, group, hparams, cache_template=cache_template)
 
-    with torch.no_grad():
-        for w_name, upd_m in deltas.items():
-            upd_matrix = upd_m.to(f"cuda:{hparams.device}")
-            w = nethook.get_parameter(model, w_name)
-            upd_matrix = upd_matrix_match_shape(upd_matrix, w.shape)
+        with torch.no_grad():
+            for w_name, upd_m in deltas.items():
+                upd_matrix = upd_m.to(f"cuda:{hparams.device}")
+                w = nethook.get_parameter(model, w_name)
+                upd_matrix = upd_matrix_match_shape(upd_matrix, w.shape)
 
-            if return_orig_weights and w_name not in weights_copy:
-                weights_copy[w_name] = w.detach().clone()
-            w[...] += upd_matrix.float()
+                if return_orig_weights and w_name not in weights_copy:
+                    weights_copy[w_name] = w.detach().clone()
+                w[...] += upd_matrix.float()
 
-    print(f"New weights successfully inserted into {list(deltas.keys())}")
+        print(f"New weights successfully inserted into {list(deltas.keys())}")
 
     return model, weights_copy
 
@@ -191,7 +236,9 @@ def execute_AlphaEdit(
                     },
                 )
                 print(f"Cached k/v pair at {cache_fname}")
-    zs = torch.stack(z_list, dim=1)
+    zs_all = torch.stack(z_list, dim=1)
+    v_bar = zs_all.mean(dim=1)
+    zs = v_bar.unsqueeze(1).repeat(1, zs_all.size(1))
 
     # Insert
     for i, layer in enumerate(hparams.layers):
